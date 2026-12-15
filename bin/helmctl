@@ -1,0 +1,53 @@
+#!/usr/bin/env node
+// helmctl — the plain API an agent uses to work with Helm: start sessions, message them, keep the project ledger.
+// Helm sets HELM_API, HELM_SESSION and HELM_PROJECT for every session it starts.
+const API = process.env.HELM_API || 'http://127.0.0.1:8941', SID = process.env.HELM_SESSION || null, PID = process.env.HELM_PROJECT;
+const [cmd, ...rest] = process.argv.slice(2);
+const flags = {}, pos = [];
+for (let i = 0; i < rest.length; i++) { if (rest[i].startsWith('--')) flags[rest[i].slice(2)] = rest[i + 1]?.startsWith('--') || rest[i + 1] === undefined ? true : rest[++i]; else pos.push(rest[i]); }
+const call = async (path, body, method) => {
+  const r = await fetch(`${API}/api/${path}`, body || method ? { method: method || 'POST', body: body ? JSON.stringify(body) : undefined } : undefined);
+  const j = await r.json(); if (!r.ok) { console.error('helmctl:', j.error); process.exit(1); } return j;
+};
+const need = (v, msg) => { if (!v) { console.error('helmctl:', msg); process.exit(2); } return v; };
+const project = () => need(flags.project || PID, 'no project (set HELM_PROJECT or pass --project)');
+const HELP = `helmctl — work with Helm from inside a session
+  helmctl spawn "<objective>" [--title T] [--model M] [--feature ID] [--no-worktree]
+                                        start a child session in its own worktree; prints its id
+  helmctl status                        sessions in this project (id, status, title, branch)
+  helmctl say <session-id> "<text>"     send a follow-up to another session
+  helmctl read <session-id>             that session's latest reply
+  helmctl ledger                        mission, features, threads, blockers and pivots
+  helmctl feature <implemented|developing|potential|deprecated> "<title>" [--def "<one-line definition>"] [--why "<reason>"] [--id ID]
+  helmctl archive <session-id>          archive a finished or abandoned session (reversible; worktree and branch are kept)
+  helmctl thread drop <id>              drop a thread that led nowhere
+  helmctl plan start "<approach>"       begin a new draft of the process plan (the user must agree before steps run)
+  helmctl plan step "<title>" --def "<what>" --done "<what done looks like>" [--deps "<title>;<title>"] [--id ID]
+  helmctl plan show                     the plan: status, steps in order, ids, dependencies
+  helmctl human "<what you need from the user>" [--kind decision|action|info]
+                                        put something on the project's human items list
+  helmctl human --resolve <id>          mark a human item settled (helmctl ledger lists open ones)
+  helmctl note <blocker|pivot> "<text>" [--resolve ID]
+  helmctl tag "<text>"                  classify text with the project's tagger (probabilities per label)`;
+const run = {
+  async spawn() { const s = await call('sessions', { projectId: project(), prompt: need(pos[0], 'spawn needs an objective'), title: flags.title, model: flags.model, featureId: flags.feature, worktree: !flags['no-worktree'], parentId: SID, by: 'agent' }); console.log(JSON.stringify({ id: s.id, branch: s.branch, cwd: s.cwd, status: s.status })); },
+  async status() { const st = await call('state'); for (const s of st.sessions.filter((x) => x.projectId === project() && !x.archived)) console.log([s.id, s.status, s.role || 'worktree', s.branch || '-', JSON.stringify(s.title), s.summary ? JSON.stringify(s.summary) : ''].join('\t')); },
+  async say() { await call(`sessions/${need(pos[0], 'say needs a session id')}/prompt`, { text: need(pos[1], 'say needs text'), from: SID }); console.log('sent'); },
+  async read() { const r = await call(`sessions/${need(pos[0], 'read needs a session id')}`); console.log(`[${r.session.status}] ${[...r.events].reverse().find((e) => e.kind === 'text' && !e.parent)?.text || '(no reply yet)'}`); },
+  async ledger() { const p = (await call('state')).projects.find((x) => x.id === project()); console.log(JSON.stringify({ mission: p.mission, humanItems: (p.human || []).filter((h) => !h.resolved), features: p.features.filter((f) => f.status !== 'deprecated'), threads: p.threads, notes: p.notes.filter((n) => !n.resolved) }, null, 1)); },
+  async feature() { const f = await call(`projects/${project()}/features`, { id: flags.id, status: need(pos[0], 'feature needs a status'), title: pos[1], def: flags.def, why: flags.why, sid: SID, by: 'agent' }); console.log(JSON.stringify(f)); },
+  async note() { if (flags.resolve) { await call(`projects/${project()}/notes`, { id: flags.resolve, resolved: true }); return console.log('resolved'); } const n = await call(`projects/${project()}/notes`, { kind: need(pos[0], 'note needs blocker|pivot'), text: need(pos[1], 'note needs text'), sid: SID, by: 'agent' }); console.log(JSON.stringify(n)); },
+  async plan() {
+    const sub = pos[0];
+    if (sub === 'start') return console.log(JSON.stringify(await call(`projects/${project()}/plan`, { action: 'start', summary: need(pos[1], 'plan start needs the approach in a few sentences'), by: 'agent' })));
+    if (sub === 'step') return console.log(JSON.stringify(await call(`projects/${project()}/plan`, { action: 'step', id: flags.id, title: need(pos[1], 'plan step needs a title'), def: flags.def, done: need(flags.done, 'plan step needs --done "<what done looks like>"'), deps: flags.deps && flags.deps !== true ? String(flags.deps).split(';').map((x) => x.trim()).filter(Boolean) : [], by: 'agent' })));
+    const p = (await call('state')).projects.find((x) => x.id === project()), steps = p.features.filter((f) => f.plan);
+    console.log(p.plan ? `Plan revision ${p.plan.rev}: ${p.plan.status === 'agreed' ? 'AGREED by the user' : 'DRAFT, awaiting the user\'s agreement'}\nApproach: ${p.plan.summary}\n` + steps.map((f) => `- [${f.status === 'implemented' ? 'built' : f.sid ? 'in worktree' : 'not started'}] ${f.id}  ${f.title}\n    done when: ${f.done || '-'}\n    needs: ${(f.deps || []).map((d) => steps.find((x) => x.id === d)?.title || d).join('; ') || 'nothing'}`).join('\n') : 'No plan yet.');
+  },
+  async human() { if (flags.resolve) { await call(`projects/${project()}/human`, { id: flags.resolve, resolved: true, by: 'agent' }); return console.log('resolved'); } console.log(JSON.stringify(await call(`projects/${project()}/human`, { text: need(pos[0], 'human needs the ask as text'), kind: flags.kind, sid: SID, by: 'agent' }))); },
+  async archive() { await call(`sessions/${need(pos[0], 'archive needs a session id')}/archive`, {}); console.log('archived'); },
+  async thread() { if (pos[0] !== 'drop') { console.error('helmctl: thread drop <id>'); process.exit(2); } await call(`projects/${project()}/threads`, { id: need(pos[1], 'thread drop needs an id') }); console.log('dropped'); },
+  async tag() { console.log(JSON.stringify(await call(`projects/${project()}/tag`, { text: need(pos[0], 'tag needs text') }))); },
+};
+if (!run[cmd]) { console.log(HELP); process.exit(cmd && cmd !== 'help' ? 2 : 0); }
+run[cmd]().catch((e) => { console.error('helmctl:', e.message); process.exit(1); });
